@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>Web Granular Synthesizer</title>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #1e1e1e; color: #ddd; padding: 20px; }
+        h1, h2, h3 { color: #fff; margin-bottom: 10px; }
+        .panel { background: #2a2a2a; padding: 15px; border-radius: 8px; margin-bottom: 20px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        .grid { display: flex; flex-wrap: wrap; gap: 20px; }
+        .control-group { background: #333; padding: 10px; border-radius: 5px; flex: 1; min-width: 200px; }
+        canvas { background: #000; width: 100%; height: 120px; border-radius: 4px; margin-top: 10px; cursor: crosshair; }
+        select, input[type="file"] { background: #444; color: #fff; border: 1px solid #555; padding: 5px; width: 100%; }
+        label { display: block; font-size: 0.85em; margin-top: 10px; color: #bbb; }
+        input[type="range"] { width: 100%; margin-top: 5px; cursor: pointer; }
+        .midi-learn-active { border: 2px solid #ff5555 !important; }
+        #status { color: #ff8888; font-weight: bold; margin-bottom: 15px; }
+    </style>
+</head>
+<body>
+
+    <h1>Web Granular Synthesizer</h1>
+    <div id="status">AudioContextを初期化するには画面をクリックしてください。</div>
+
+    <div class="grid">
+        <div class="panel control-group">
+            <h3>I/O & MIDI</h3>
+            <label>Audio Source (WAV/MP3)</label>
+            <input type="file" id="audio-file" accept="audio/*">
+            <label>MIDI Input Device</label>
+            <select id="midi-input"></select>
+            <label>Audio Output Device</label>
+            <select id="audio-output"></select>
+        </div>
+
+        <div class="panel control-group" style="flex: 2;">
+            <h3>Waveform & Position</h3>
+            <canvas id="waveform"></canvas>
+        </div>
+    </div>
+
+    <div class="grid">
+        <div class="panel control-group">
+            <h3>Global ADSR</h3>
+            <label>Attack: <span id="g-a-val">0.1</span>s</label>
+            <input type="range" id="g-a" min="0" max="5" step="0.01" value="0.1" data-cc="">
+            <label>Decay: <span id="g-d-val">0.5</span>s</label>
+            <input type="range" id="g-d" min="0" max="5" step="0.01" value="0.5" data-cc="">
+            <label>Sustain: <span id="g-s-val">0.8</span></label>
+            <input type="range" id="g-s" min="0" max="1" step="0.01" value="0.8" data-cc="">
+            <label>Release: <span id="g-r-val">1.0</span>s</label>
+            <input type="range" id="g-r" min="0" max="5" step="0.01" value="1.0" data-cc="">
+        </div>
+
+        <div class="panel control-group">
+            <h3>Grain Parameters</h3>
+            <label>Density (Grains/sec): <span id="g-density-val">20</span></label>
+            <input type="range" id="g-density" min="1" max="100" step="1" value="20" data-cc="">
+            <label>Position Scatter: <span id="g-scatter-val">0.05</span>s</label>
+            <input type="range" id="g-scatter" min="0" max="1" step="0.01" value="0.05" data-cc="">
+            <label>Playback Speed: <span id="g-speed-val">1.0</span>x</label>
+            <input type="range" id="g-speed" min="0.1" max="4" step="0.01" value="1.0" data-cc="">
+            <label>Direction: <span id="g-dir-val">Forward</span></label>
+            <input type="range" id="g-dir" min="0" max="1" step="1" value="0" data-cc="">
+        </div>
+
+        <div class="panel control-group">
+            <h3>Grain ADSR</h3>
+            <label>Attack: <span id="gr-a-val">0.05</span>s</label>
+            <input type="range" id="gr-a" min="0.001" max="0.5" step="0.001" value="0.05" data-cc="">
+            <label>Decay: <span id="gr-d-val">0.1</span>s</label>
+            <input type="range" id="gr-d" min="0.001" max="0.5" step="0.001" value="0.1" data-cc="">
+            <label>Sustain: <span id="gr-s-val">0.5</span></label>
+            <input type="range" id="gr-s" min="0" max="1" step="0.01" value="0.5" data-cc="">
+            <label>Release: <span id="gr-r-val">0.1</span>s</label>
+            <input type="range" id="gr-r" min="0.001" max="1" step="0.001" value="0.1" data-cc="">
+        </div>
+        
+        <div class="panel control-group">
+            <h3>Effects</h3>
+            <label>Reverb Mix: <span id="rev-mix-val">0.3</span></label>
+            <input type="range" id="rev-mix" min="0" max="1" step="0.01" value="0.3" data-cc="">
+        </div>
+    </div>
+
+<script>
+    let audioCtx;
+    let audioBuffer = null;
+    let masterGain, reverbNode, cleanGain, reverbGain;
+    let reverseBuffer = null;
+    
+    // State
+    let activeVoices = {}; // NoteNumber -> { interval, globalGainNode }
+    let basePosition = 0; // 0 to 1
+    let midiLearnTarget = null;
+    
+    const uiParams = {
+        'g-a': 0.1, 'g-d': 0.5, 'g-s': 0.8, 'g-r': 1.0,
+        'g-density': 20, 'g-scatter': 0.05, 'g-speed': 1.0, 'g-dir': 0, // 0=Fwd, 1=Rev
+        'gr-a': 0.05, 'gr-d': 0.1, 'gr-s': 0.5, 'gr-r': 0.1,
+        'rev-mix': 0.3
+    };
+    
+    // UI Init
+    document.querySelectorAll('input[type="range"]').forEach(el => {
+        el.addEventListener('input', (e) => {
+            uiParams[e.target.id] = parseFloat(e.target.value);
+            const valLabel = document.getElementById(`${e.target.id}-val`);
+            if (valLabel) valLabel.innerText = e.target.id === 'g-dir' ? (e.target.value == '0' ? 'Forward' : 'Reverse') : e.target.value;
+            if(e.target.id === 'rev-mix') updateReverbMix();
+        });
+        
+        // MIDI Learn on Right Click
+        el.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            if(midiLearnTarget) midiLearnTarget.classList.remove('midi-learn-active');
+            midiLearnTarget = e.target;
+            midiLearnTarget.classList.add('midi-learn-active');
+            document.getElementById('status').innerText = `MIDI Learn: Please move a knob/slider for ${e.target.id}`;
+            document.getElementById('status').style.color = '#ffff00';
+        });
+    });
+
+    // Initialize AudioContext on first click
+    document.body.addEventListener('click', async () => {
+        if (!audioCtx) {
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+            setupAudioGraph();
+            await setupI_O();
+            document.getElementById('status').innerText = 'Ready. Play via MIDI or map CC via right-click on sliders.';
+            document.getElementById('status').style.color = '#88ff88';
+        }
+    }, { once: true });
+
+    function setupAudioGraph() {
+        masterGain = audioCtx.createGain();
+        cleanGain = audioCtx.createGain();
+        reverbGain = audioCtx.createGain();
+        reverbNode = audioCtx.createConvolver();
+        
+        // Generate simple impulse response for Reverb
+        let rate = audioCtx.sampleRate;
+        let length = rate * 2.0; // 2 sec
+        let impulse = audioCtx.createBuffer(2, length, rate);
+        for (let i = 0; i < 2; i++) {
+            let channel = impulse.getChannelData(i);
+            for (let j = 0; j < length; j++) {
+                channel[j] = (Math.random() * 2 - 1) * Math.pow(1 - j / length, 3);
+            }
+        }
+        reverbNode.buffer = impulse;
+
+        masterGain.connect(cleanGain);
+        masterGain.connect(reverbNode);
+        reverbNode.connect(reverbGain);
+        cleanGain.connect(audioCtx.destination);
+        reverbGain.connect(audioCtx.destination);
+        updateReverbMix();
+    }
+
+    function updateReverbMix() {
+        if(!cleanGain) return;
+        let mix = uiParams['rev-mix'];
+        cleanGain.gain.value = 1 - mix;
+        reverbGain.gain.value = mix;
+    }
+
+    // Audio Output Selection (setSinkId)
+    async function setupI_O() {
+        if(navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const outputSelect = document.getElementById('audio-output');
+            devices.forEach(device => {
+                if(device.kind === 'audiooutput') {
+                    const opt = document.createElement('option');
+                    opt.value = device.deviceId;
+                    opt.text = device.label || `Device ${outputSelect.length + 1}`;
+                    outputSelect.appendChild(opt);
+                }
+            });
+            outputSelect.addEventListener('change', async (e) => {
+                if(typeof audioCtx.setSinkId === 'function') {
+                    try {
+                        await audioCtx.setSinkId(e.target.value);
+                    } catch (err) {
+                        console.error('Error setting audio output:', err);
+                    }
+                } else {
+                    alert('お使いのブラウザは出力デバイスの切り替え(setSinkId)に対応していません。');
+                }
+            });
+        }
+    }
+
+    // MIDI Setup
+    if (navigator.requestMIDIAccess) {
+        navigator.requestMIDIAccess().then(midiAccess => {
+            const inputs = midiAccess.inputs.values();
+            const midiSelect = document.getElementById('midi-input');
+            for (let input of inputs) {
+                const opt = document.createElement('option');
+                opt.value = input.id;
+                opt.text = input.name;
+                midiSelect.appendChild(opt);
+                input.onmidimessage = handleMIDIMessage;
+            }
+            midiAccess.onstatechange = (e) => {
+                if(e.port.type === 'input' && e.port.state === 'connected' && !midiSelect.querySelector(`option[value="${e.port.id}"]`)) {
+                     const opt = document.createElement('option');
+                     opt.value = e.port.id; opt.text = e.port.name; midiSelect.appendChild(opt);
+                     e.port.onmidimessage = handleMIDIMessage;
+                }
+            };
+        }).catch(err => console.log('MIDI Access failed', err));
+    }
+
+    function handleMIDIMessage(e) {
+        if (!audioCtx) return;
+        const [status, data1, data2] = e.data;
+        const type = status & 0xf0;
+
+        if (type === 0x90 && data2 > 0) {
+            // Note On
+            playNoteOn(data1, data2 / 127);
+        } else if (type === 0x80 || (type === 0x90 && data2 === 0)) {
+            // Note Off
+            playNoteOff(data1);
+        } else if (type === 0xB0) {
+            // CC
+            handleCC(data1, data2);
+        }
+    }
+
+    function handleCC(cc, val) {
+        // MIDI Learn logic
+        if (midiLearnTarget) {
+            midiLearnTarget.dataset.cc = cc;
+            document.getElementById('status').innerText = `Mapped CC ${cc} to ${midiLearnTarget.id}`;
+            document.getElementById('status').style.color = '#88ff88';
+            midiLearnTarget.classList.remove('midi-learn-active');
+            midiLearnTarget = null;
+            return;
+        }
+
+        // Apply mapped CCs
+        document.querySelectorAll('input[type="range"]').forEach(el => {
+            if (parseInt(el.dataset.cc) === cc) {
+                const min = parseFloat(el.min);
+                const max = parseFloat(el.max);
+                const step = parseFloat(el.step);
+                let newVal = min + (val / 127) * (max - min);
+                
+                // Snap to step
+                newVal = Math.round(newVal / step) * step;
+                el.value = newVal;
+                
+                // Trigger input event to update state and UI
+                el.dispatchEvent(new Event('input'));
+            }
+        });
+    }
+
+    // Audio File Loading
+    document.getElementById('audio-file').addEventListener('change', (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = async (ev) => {
+            if(!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            audioCtx.decodeAudioData(ev.target.result, (buffer) => {
+                audioBuffer = buffer;
+                
+                // Create reversed buffer
+                reverseBuffer = audioCtx.createBuffer(buffer.numberOfChannels, buffer.length, buffer.sampleRate);
+                for(let i=0; i<buffer.numberOfChannels; i++) {
+                    let dest = reverseBuffer.getChannelData(i);
+                    let src = buffer.getChannelData(i);
+                    for(let j=0; j<buffer.length; j++) {
+                        dest[j] = src[buffer.length - 1 - j];
+                    }
+                }
+                drawWaveform();
+            });
+        };
+        reader.readAsArrayBuffer(file);
+    });
+
+    // Waveform Drawing
+    const canvas = document.getElementById('waveform');
+    const ctx = canvas.getContext('2d');
+    function drawWaveform() {
+        if (!audioBuffer) return;
+        canvas.width = canvas.parentElement.clientWidth;
+        const data = audioBuffer.getChannelData(0);
+        const step = Math.ceil(data.length / canvas.width);
+        const amp = canvas.height / 2;
+        ctx.fillStyle = '#000'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.strokeStyle = '#00ff88'; ctx.beginPath();
+        
+        for (let i = 0; i < canvas.width; i++) {
+            let min = 1.0, max = -1.0;
+            for (let j = 0; j < step; j++) {
+                const datum = data[(i * step) + j];
+                if (datum < min) min = datum;
+                if (datum > max) max = datum;
+            }
+            ctx.moveTo(i, (1 + min) * amp);
+            ctx.lineTo(i, (1 + max) * amp);
+        }
+        ctx.stroke();
+        drawPlayhead();
+    }
+
+    function drawPlayhead() {
+        if(!audioBuffer) return;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        drawWaveform(); // redraw base
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
+        ctx.fillRect(basePosition * canvas.width - 2, 0, 4, canvas.height);
+    }
+
+    canvas.addEventListener('mousedown', (e) => updateBasePosition(e));
+    canvas.addEventListener('mousemove', (e) => { if(e.buttons === 1) updateBasePosition(e); });
+    function updateBasePosition(e) {
+        const rect = canvas.getBoundingClientRect();
+        basePosition = Math.max(0, Math.min(1, (e.clientX - rect.left) / canvas.width));
+        drawPlayhead();
+    }
+
+    // Synth Engine
+    function playNoteOn(note, velocity) {
+        if (!audioBuffer) return;
+        if (activeVoices[note]) playNoteOff(note); // Retrigger
+
+        const voiceGain = audioCtx.createGain();
+        voiceGain.connect(masterGain);
+        
+        // Global ADSR - Attack
+        const now = audioCtx.currentTime;
+        voiceGain.gain.setValueAtTime(0, now);
+        voiceGain.gain.linearRampToValueAtTime(velocity, now + uiParams['g-a']);
+        voiceGain.gain.linearRampToValueAtTime(velocity * uiParams['g-s'], now + uiParams['g-a'] + uiParams['g-d']);
+
+        // Pitch Calculation (Middle C = 60 = 1x rate)
+        const playbackRate = Math.pow(2, (note - 60) / 12) * uiParams['g-speed'];
+
+        // Grain Spawner
+        const intervalMs = 1000 / uiParams['g-density'];
+        const intervalId = setInterval(() => {
+            spawnGrain(voiceGain, playbackRate);
+        }, intervalMs);
+
+        activeVoices[note] = { interval: intervalId, gainNode: voiceGain };
+    }
+
+    function playNoteOff(note) {
+        if (activeVoices[note]) {
+            const voice = activeVoices[note];
+            clearInterval(voice.interval);
+            
+            // Global ADSR - Release
+            const now = audioCtx.currentTime;
+            voice.gainNode.gain.cancelScheduledValues(now);
+            voice.gainNode.gain.setValueAtTime(voice.gainNode.gain.value, now);
+            voice.gainNode.gain.linearRampToValueAtTime(0, now + uiParams['g-r']);
+            
+            // Cleanup
+            setTimeout(() => {
+                voice.gainNode.disconnect();
+            }, uiParams['g-r'] * 1000 + 100);
+            
+            delete activeVoices[note];
+        }
+    }
+
+    function spawnGrain(destinationGain, pitchRate) {
+        const source = audioCtx.createBufferSource();
+        const grainEnvelope = audioCtx.createGain();
+        
+        source.buffer = uiParams['g-dir'] === 1 ? reverseBuffer : audioBuffer;
+        source.playbackRate.value = pitchRate;
+
+        // Position & Scatter
+        const duration = uiParams['gr-a'] + uiParams['gr-d'] + uiParams['gr-r']; 
+        let startPos = basePosition * source.buffer.duration;
+        startPos += (Math.random() * 2 - 1) * uiParams['g-scatter'];
+        if(uiParams['g-dir'] === 1) {
+            // Reverse buffer mapping
+            startPos = source.buffer.duration - startPos - duration;
+        }
+        startPos = Math.max(0, Math.min(startPos, source.buffer.duration - duration));
+
+        // Grain ADSR
+        const now = audioCtx.currentTime;
+        grainEnvelope.gain.setValueAtTime(0, now);
+        grainEnvelope.gain.linearRampToValueAtTime(1, now + uiParams['gr-a']);
+        grainEnvelope.gain.linearRampToValueAtTime(uiParams['gr-s'], now + uiParams['gr-a'] + uiParams['gr-d']);
+        // Grains have fixed duration, so we trigger release automatically
+        const releaseStart = now + uiParams['gr-a'] + uiParams['gr-d'];
+        grainEnvelope.gain.setValueAtTime(uiParams['gr-s'], releaseStart);
+        grainEnvelope.gain.linearRampToValueAtTime(0, releaseStart + uiParams['gr-r']);
+
+        source.connect(grainEnvelope);
+        grainEnvelope.connect(destinationGain);
+
+        source.start(now, startPos, duration);
+        
+        // Garbage Collection Hint
+        source.onended = () => {
+            source.disconnect();
+            grainEnvelope.disconnect();
+        };
+    }
+
+</script>
+</body>
+</html>
